@@ -441,6 +441,15 @@ export interface TradeRecord {
   exchangeOrderStatus?: 'OPEN' | 'TP HIT' | 'SL HIT' | 'MANUAL CLOSE' | 'CLOSED';
   exchangeOrderExitPrice?: number;
   exchangeOrderClosedAt?: string;
+  productId?: number;
+  contractValue?: number;
+  isExchange?: boolean;
+  autoCloseProfitTriggered?: boolean;
+  autoCloseLossTriggered?: boolean;
+  autoCloseLastAttemptAt?: number;
+  autoCloseNote?: string;
+  partialProfitAmount?: number;
+  partialProfitPrice?: number;
   highestPrice?: number;
   lowestPrice?: number;
   grossPnl?: number;

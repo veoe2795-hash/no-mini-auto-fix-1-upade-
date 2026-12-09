@@ -172,6 +172,10 @@ export default function App() {
   const alertedTradesRef = useRef<Set<string>>(new Set());
   const alertedErrorsRef = useRef<Set<string>>(new Set());
   const isInitialLoadRef = useRef<boolean>(true);
+  const productsRef = useRef<DeltaProduct[]>([]);
+  useEffect(() => {
+    productsRef.current = products;
+  }, [products]);
 
   // State initialization routine: Triggers a full data synchronization (trades, open positions, history)
   // immediately upon detecting a transition from a 'Disconnected' or 'Offline' state back to 'Connected'.
@@ -678,10 +682,13 @@ export default function App() {
           // 3. Direct real-time WebSocket sync for Live Orders & Positions (millisecond precision)
           setTrades((prevTrades) => {
             let tradesChanged = false;
+            const currentProducts = productsRef.current;
             const updated = prevTrades.map((t) => {
+              const cleanCoin = t.coin.replace(/[^A-Z0-9]/g, '');
               const matchedTick =
+                (t.productId ? ticksByProductId.get(t.productId) : undefined) ||
                 ticksBySymbol.get(t.coin) ||
-                ticksBySymbol.get(t.coin.replace(/[^A-Z0-9]/g, '')) ||
+                ticksBySymbol.get(cleanCoin) ||
                 ticksBySymbol.get(`C-${t.coin}`) ||
                 ticksBySymbol.get(`${t.coin}USD`) ||
                 ticksBySymbol.get(`${t.coin}USDT`);
@@ -701,116 +708,66 @@ export default function App() {
               const isBuy = t.side === 'BUY';
               const fillPrice = t.actualFillPrice || t.entryPrice;
 
+              const matchedProduct = currentProducts.find(
+                (p) =>
+                  (t.productId && p.id === t.productId) ||
+                  p.symbol === t.coin ||
+                  p.symbol?.replace(/[^A-Z0-9]/g, '') === cleanCoin
+              );
+              const parsedProdCv = matchedProduct?.contract_value
+                ? parseFloat(String(matchedProduct.contract_value))
+                : 0;
+              const contractValue =
+                t.contractValue && t.contractValue > 0
+                  ? t.contractValue
+                  : parsedProdCv > 0
+                  ? parsedProdCv
+                  : cleanCoin.startsWith('BTC')
+                  ? 0.001
+                  : cleanCoin.startsWith('ETH')
+                  ? 0.01
+                  : cleanCoin.startsWith('SOL')
+                  ? 0.1
+                  : 1;
+
               let unrealizedPnl = t.unrealizedPnl;
               let pnlPercent = t.pnlPercent;
-              let status = t.status;
-              let realizedPnl = t.realizedPnl;
-              let exitPrice = t.exitPrice;
-              let closedAt = t.closedAt;
-              let partialProfitBooked = t.partialProfitBooked;
-              let partialProfitBookedAt = t.partialProfitBookedAt;
-              let partialProfitBookedPrice = t.partialProfitBookedPrice;
-              let partialProfitBookedPnl = t.partialProfitBookedPnl;
+              let normalSetupSnapshot = t.normalSetupSnapshot;
+
+              const lev = t.leverage || 10;
+              const notional = fillPrice * t.quantity * contractValue;
+              const marginAllocated =
+                t.margin && t.margin > 0
+                  ? t.margin
+                  : t.capitalUsed && t.capitalUsed > 0
+                  ? t.capitalUsed
+                  : notional > 0
+                  ? notional / lev
+                  : 100;
 
               if (t.status === 'OPEN') {
-                const diff = isBuy ? (tickLivePrice - fillPrice) : (fillPrice - tickLivePrice);
-                const rawPercent = fillPrice > 0 ? (diff / fillPrice) * 100 * (t.leverage || 10) : 0;
-                pnlPercent = Math.round(rawPercent * 100) / 100;
+                const diff = isBuy ? tickLivePrice - fillPrice : fillPrice - tickLivePrice;
+                unrealizedPnl = Math.round(diff * t.quantity * contractValue * 100) / 100;
+                pnlPercent =
+                  marginAllocated > 0
+                    ? Math.round((unrealizedPnl / marginAllocated) * 10000) / 100
+                    : 0;
 
-                const marginAllocated = t.margin || t.capitalUsed || 100;
-                unrealizedPnl = Math.round((marginAllocated * (rawPercent / 100)) * 100) / 100;
-
-                // 50% TP Progress calculation (Halfway point between entry and TP)
-                const halfTpPrice = (fillPrice + t.tp) / 2;
-                const hitHalfTp = isBuy ? (tickLivePrice >= halfTpPrice) : (tickLivePrice <= halfTpPrice);
-                if (hitHalfTp && !partialProfitBooked) {
-                  partialProfitBooked = true;
-                  partialProfitBookedAt = new Date().toISOString();
-                  partialProfitBookedPrice = tickLivePrice;
-                  partialProfitBookedPnl = Math.round((unrealizedPnl * 0.5) * 100) / 100;
-                }
-
-                // Live TP / SL check
-                const hitTp = isBuy ? (tickLivePrice >= t.tp) : (tickLivePrice <= t.tp);
-                const hitSl = isBuy ? (tickLivePrice <= t.sl) : (tickLivePrice >= t.sl);
-
-                let normalSetupSnapshot = t.normalSetupSnapshot;
-                let exchangeOrderStatus = t.exchangeOrderStatus || 'OPEN';
-                let exchangeOrderExitPrice = t.exchangeOrderExitPrice;
-                let exchangeOrderClosedAt = t.exchangeOrderClosedAt;
-
-                if (t.isSideChangedOrder && normalSetupSnapshot) {
+                if (t.isSideChangedOrder && normalSetupSnapshot && (normalSetupSnapshot.status || 'OPEN') === 'OPEN') {
                   const normDirection = normalSetupSnapshot.direction;
                   const normIsBuy = normDirection.includes('BUY') || normDirection === 'BUY/LONG';
                   const normEntry = normalSetupSnapshot.entry || fillPrice;
-                  const normTp = normalSetupSnapshot.tp1;
-                  const normSl = normalSetupSnapshot.sl;
+                  const normDiff = normIsBuy ? tickLivePrice - normEntry : normEntry - tickLivePrice;
+                  const normPnl = Math.round(normDiff * t.quantity * contractValue * 100) / 100;
+                  const normNotional = normEntry * t.quantity * contractValue;
+                  const normMargin = marginAllocated > 0 ? marginAllocated : normNotional > 0 ? normNotional / lev : 100;
+                  const normPnlPct = normMargin > 0 ? Math.round((normPnl / normMargin) * 10000) / 100 : 0;
 
-                  let normStatus = normalSetupSnapshot.status || 'OPEN';
-                  let normExitPrice = normalSetupSnapshot.exitPrice;
-                  let normClosedAt = normalSetupSnapshot.closedAt;
-
-                  if (normStatus === 'OPEN') {
-                    const normDiff = normIsBuy ? (tickLivePrice - normEntry) : (normEntry - tickLivePrice);
-                    const normPnlPct = normEntry > 0 ? (normDiff / normEntry) * 100 * (t.leverage || 10) : 0;
-                    const normPnl = Math.round((marginAllocated * (normPnlPct / 100)) * 100) / 100;
-
-                    const normHitTp = normIsBuy ? (tickLivePrice >= normTp) : (tickLivePrice <= normTp);
-                    const normHitSl = normIsBuy ? (tickLivePrice <= normSl) : (tickLivePrice >= normSl);
-
-                    if (normHitTp) {
-                      normStatus = 'TP HIT';
-                      normExitPrice = tickLivePrice;
-                      normClosedAt = new Date().toISOString();
-                    } else if (normHitSl) {
-                      normStatus = 'SL HIT';
-                      normExitPrice = tickLivePrice;
-                      normClosedAt = new Date().toISOString();
-                    }
-
-                    normalSetupSnapshot = {
-                      ...normalSetupSnapshot,
-                      pnl: normPnl,
-                      pnlPercent: Math.round(normPnlPct * 100) / 100,
-                      status: normStatus,
-                      exitPrice: normExitPrice,
-                      closedAt: normClosedAt,
-                    };
-                  }
-
-                  if (exchangeOrderStatus === 'OPEN') {
-                    if (hitTp) {
-                      exchangeOrderStatus = 'TP HIT';
-                      exchangeOrderExitPrice = tickLivePrice;
-                      exchangeOrderClosedAt = new Date().toISOString();
-                    } else if (hitSl) {
-                      exchangeOrderStatus = 'SL HIT';
-                      exchangeOrderExitPrice = tickLivePrice;
-                      exchangeOrderClosedAt = new Date().toISOString();
-                    }
-                  }
-
-                  // Keep trade OPEN in Live Orders until BOTH legs finish or manual close
-                  if (exchangeOrderStatus === 'OPEN' || normStatus === 'OPEN') {
-                    status = 'OPEN';
-                  } else {
-                    status = exchangeOrderStatus === 'TP HIT' ? 'TP HIT' : 'SL HIT';
-                    realizedPnl = unrealizedPnl;
-                    exitPrice = tickLivePrice;
-                    closedAt = exchangeOrderClosedAt || new Date().toISOString();
-                  }
-                } else {
-                  if (hitTp) {
-                    status = 'TP HIT';
-                    realizedPnl = unrealizedPnl;
-                    exitPrice = tickLivePrice;
-                    closedAt = new Date().toISOString();
-                  } else if (hitSl) {
-                    status = 'SL HIT';
-                    realizedPnl = unrealizedPnl;
-                    exitPrice = tickLivePrice;
-                    closedAt = new Date().toISOString();
-                  }
+                  normalSetupSnapshot = {
+                    ...normalSetupSnapshot,
+                    pnl: normPnl,
+                    pnlPercent: normPnlPct,
+                  };
                 }
               }
 
@@ -819,19 +776,9 @@ export default function App() {
                 currentPrice: tickLivePrice,
                 unrealizedPnl,
                 pnlPercent,
-                status,
-                realizedPnl,
-                exitPrice,
-                closedAt,
-                partialProfitBooked,
-                partialProfitBookedAt,
-                partialProfitBookedPrice,
-                partialProfitBookedPnl,
-                margin: t.margin || t.capitalUsed || 100,
-                normalSetupSnapshot: t.normalSetupSnapshot ? (t.normalSetupSnapshot) : undefined,
-                exchangeOrderStatus: t.exchangeOrderStatus,
-                exchangeOrderExitPrice: t.exchangeOrderExitPrice,
-                exchangeOrderClosedAt: t.exchangeOrderClosedAt,
+                margin: marginAllocated,
+                contractValue,
+                normalSetupSnapshot,
               };
             });
 
@@ -1129,6 +1076,10 @@ export default function App() {
       const data = await res.json();
       if (res.ok && data.success && data.config) {
         setConfig(data.config);
+        if (Array.isArray(data.trades)) {
+          setTrades(data.trades);
+        }
+        await fetchStatus();
         addAlert({
           type: 'TRIGGER',
           title: 'Auto Close Settings Updated',
@@ -1141,6 +1092,27 @@ export default function App() {
       return { success: false, error: data.error || 'Failed to update auto close settings' };
     } catch (err: any) {
       return { success: false, error: err.message || 'Network error' };
+    }
+  };
+
+  // Manual Live Sync with Delta Exchange (positions, fills, PnL, open TP/SL brackets)
+  const handleSyncTrades = async () => {
+    try {
+      const res = await fetch('/api/trades/sync', { method: 'POST' });
+      const data = await res.json();
+      if (Array.isArray(data.trades)) {
+        setTrades(data.trades);
+      }
+      if (data.status) {
+        setStatus(data.status);
+      }
+      if (res.ok && data.success) {
+        await fetchMarketData();
+        return { success: true };
+      }
+      return { success: false, error: data.error || 'Live sync failed' };
+    } catch (err: any) {
+      return { success: false, error: err.message || 'Network error during live sync' };
     }
   };
 
@@ -1344,6 +1316,7 @@ export default function App() {
             status={status}
             trades={trades}
             setups={setups}
+            history={history}
             onNavigateTab={(tab) => setActiveTab(tab)}
           />
         )}
@@ -1427,17 +1400,17 @@ export default function App() {
                   coin: foundTrade.coin,
                   exchange: 'Delta',
                   instrumentType: 'Future',
-                  direction: foundTrade.direction,
+                  direction: foundTrade.side === 'BUY' ? 'BUY/LONG' : 'SELL/SHORT',
                   currentPrice: foundTrade.currentPrice,
                   triggerPrice: foundTrade.entryPrice,
                   entryPrice: foundTrade.entryPrice,
-                  tp1: foundTrade.tp1,
+                  tp1: foundTrade.tp,
                   sl: foundTrade.sl,
                   distanceToTrigger: 0,
                   distanceToTriggerPercent: 0,
-                  expectedMovePercent: Math.abs(((foundTrade.tp1 - foundTrade.entryPrice) / foundTrade.entryPrice) * 100),
+                  expectedMovePercent: Math.abs(((foundTrade.tp - foundTrade.entryPrice) / foundTrade.entryPrice) * 100),
                   riskPercent: Math.abs(((foundTrade.entryPrice - foundTrade.sl) / foundTrade.entryPrice) * 100),
-                  rewardPercent: Math.abs(((foundTrade.tp1 - foundTrade.entryPrice) / foundTrade.entryPrice) * 100),
+                  rewardPercent: Math.abs(((foundTrade.tp - foundTrade.entryPrice) / foundTrade.entryPrice) * 100),
                   riskReward: 5,
                   score: 88,
                   historicalProbability: 82,
@@ -1594,6 +1567,7 @@ export default function App() {
             onClearDay={handleClearDay}
             onClearAllTrades={handleClearAllTrades}
             onUpdateAutoCloseSettings={handleUpdateAutoCloseSettings}
+            onSyncTrades={handleSyncTrades}
           />
         )}
 

@@ -131,8 +131,9 @@ export function createApiRouter(worker: SmartBotWorker): Router {
         authError: undefined,
       });
       worker.setConnectionState('CONNECTED');
-      // Immediately trigger loop update to load instruments & tickers
+      // Immediately trigger loop update & live exchange position sync
       worker.start();
+      worker.syncPositionsFast().catch(() => {});
     } else {
       db.updateConfig({
         isConnected: false,
@@ -522,27 +523,37 @@ export function createApiRouter(worker: SmartBotWorker): Router {
     }
   });
 
-  // 11. Interactive TP/SL Update with Delta Verification
-  router.post('/trades/update-tpsl', async (req, res) => {
-    const { tradeId, tp, sl } = req.body;
-    const trades = db.getTrades();
-    const trade = trades.find((t) => t.tradeId === tradeId);
+  // 10c. Manual Live Exchange Sync (Positions, Fills, PnL, and Open TP/SL Brackets)
+  router.post('/trades/sync', async (req, res) => {
+    try {
+      const result = await worker.forceSyncWithExchange();
+      if (!result.success) {
+        return res.status(400).json({ success: false, error: result.error, trades: db.getTrades(), status: worker.getStatus() });
+      }
+      res.json({ success: true, trades: db.getTrades(), status: worker.getStatus() });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message || 'Live exchange sync failed' });
+    }
+  });
 
-    if (!trade) {
-      return res.status(404).json({ error: 'Trade record not found' });
+  // 11. Interactive TP/SL Update with Delta Exchange Verification
+  router.post('/trades/update-tpsl', async (req, res) => {
+    const { tradeId, tp, sl } = req.body || {};
+    if (!tradeId) {
+      return res.status(400).json({ success: false, error: 'tradeId is required' });
     }
 
     try {
-      if (tp !== undefined) {
-        trade.tp = Number(tp);
+      const parsedTp = tp !== undefined && tp !== '' && tp !== null ? Number(tp) : undefined;
+      const parsedSl = sl !== undefined && sl !== '' && sl !== null ? Number(sl) : undefined;
+      const result = await worker.updateTradeTpSl(tradeId, parsedTp, parsedSl);
+      if (!result.success) {
+        const statusCode = result.error?.includes('not found') ? 404 : 400;
+        return res.status(statusCode).json({ success: false, error: result.error || 'Delta Exchange rejected TP/SL update' });
       }
-      if (sl !== undefined) {
-        trade.sl = Number(sl);
-      }
-      db.saveTrade(trade);
-      res.json({ success: true, trade });
+      res.json({ success: true, trade: result.trade });
     } catch (err: any) {
-      res.status(500).json({ error: `TP/SL Update failed: ${err.message}` });
+      res.status(500).json({ success: false, error: `TP/SL Update failed: ${err.message}` });
     }
   });
 
@@ -564,7 +575,7 @@ export function createApiRouter(worker: SmartBotWorker): Router {
   });
 
   // 11g. Auto Close Order on Exchange Settings
-  router.post('/trades/auto-close-settings', (req, res) => {
+  router.post('/trades/auto-close-settings', async (req, res) => {
     try {
       const {
         enabled,
@@ -575,18 +586,67 @@ export function createApiRouter(worker: SmartBotWorker): Router {
       } = req.body || {};
 
       const currentConfig = db.getConfig();
+
+      const sanitizePct = (val: any, prev: number | null | undefined): number | null | undefined => {
+        if (val === undefined) return prev;
+        if (val === null || val === '') return null;
+        const num = Number(val);
+        if (!Number.isFinite(num) || num <= 0) return null;
+        return Math.round(num * 100) / 100;
+      };
+
+      const nextProfit = sanitizePct(profitPnlPercent, currentConfig.autoCloseProfitPnlPercent);
+      const nextLoss = sanitizePct(lossPnlPercent, currentConfig.autoCloseLossPnlPercent);
+      const nextEnabled = enabled !== undefined ? Boolean(enabled) : currentConfig.autoCloseOnExchangeEnabled;
+      const nextLotMode = lotMode === 'CUSTOM' || lotMode === 'ALL' ? lotMode : (currentConfig.autoCloseLotMode || 'ALL');
+      const nextLotSize =
+        lotSize !== undefined && Number.isFinite(Number(lotSize)) && Number(lotSize) > 0
+          ? Math.max(1, Math.floor(Number(lotSize)))
+          : (currentConfig.autoCloseLotSize || 1);
+
+      const thresholdsOrModeChanged =
+        nextProfit !== currentConfig.autoCloseProfitPnlPercent ||
+        nextLoss !== currentConfig.autoCloseLossPnlPercent ||
+        nextLotMode !== currentConfig.autoCloseLotMode ||
+        nextLotSize !== currentConfig.autoCloseLotSize ||
+        (nextEnabled && !currentConfig.autoCloseOnExchangeEnabled);
+
       const updatedConfig = db.updateConfig({
-        autoCloseOnExchangeEnabled: enabled !== undefined ? Boolean(enabled) : currentConfig.autoCloseOnExchangeEnabled,
-        autoCloseProfitPnlPercent: profitPnlPercent !== undefined ? (profitPnlPercent === null ? null : Number(profitPnlPercent)) : currentConfig.autoCloseProfitPnlPercent,
-        autoCloseLossPnlPercent: lossPnlPercent !== undefined ? (lossPnlPercent === null ? null : Number(lossPnlPercent)) : currentConfig.autoCloseLossPnlPercent,
-        autoCloseLotMode: lotMode !== undefined ? lotMode : currentConfig.autoCloseLotMode,
-        autoCloseLotSize: lotSize !== undefined ? Math.max(1, Number(lotSize)) : currentConfig.autoCloseLotSize,
+        autoCloseOnExchangeEnabled: nextEnabled,
+        autoCloseProfitPnlPercent: nextProfit ?? null,
+        autoCloseLossPnlPercent: nextLoss ?? null,
+        autoCloseLotMode: nextLotMode,
+        autoCloseLotSize: nextLotSize,
       });
+
+      // Reset single-fire Auto Close guards & attempt cooldowns on OPEN trades when rules change
+      if (thresholdsOrModeChanged) {
+        for (const t of db.getTrades()) {
+          if (t.status === 'OPEN') {
+            if (
+              t.autoCloseProfitTriggered ||
+              t.autoCloseLossTriggered ||
+              t.autoCloseLastAttemptAt
+            ) {
+              t.autoCloseProfitTriggered = false;
+              t.autoCloseLossTriggered = false;
+              t.autoCloseLastAttemptAt = undefined;
+              db.saveTrade(t);
+            }
+          }
+        }
+      }
+
+      // Immediately sync live exchange positions & evaluate Auto Close if enabled
+      if (updatedConfig.autoCloseOnExchangeEnabled && worker.hasActiveCredentials()) {
+        await worker.forceSyncWithExchange().catch(() => {});
+      }
 
       res.json({
         success: true,
         message: 'Auto Close settings updated successfully',
         config: updatedConfig,
+        trades: db.getTrades(),
       });
     } catch (err: any) {
       res.status(500).json({ error: err.message || 'Failed to update auto close settings' });

@@ -206,7 +206,7 @@ export class DeltaExchangeClient {
     };
 
     let bodyString = '';
-    if (body && (method === 'POST' || method === 'PUT')) {
+    if (body && (method === 'POST' || method === 'PUT' || method === 'DELETE')) {
       bodyString = JSON.stringify(body);
     }
 
@@ -565,11 +565,37 @@ export class DeltaExchangeClient {
   }
 
   /**
-   * Authenticated: Cancel all open/conditional/bracket orders for a specific product
+   * Authenticated: Fetch recent fills for exact exit price & realized PnL reconciliation
+   */
+  public async getFills(productId?: number, pageSize = 20): Promise<{ fills: any[]; latencyMs: number } | DeltaApiError> {
+    const params: Record<string, string | number | undefined> = { page_size: pageSize };
+    if (productId) {
+      params.product_ids = String(productId);
+    }
+    const res = await this.request<any[]>('GET', '/v2/fills', params, undefined, true);
+    if ('isError' in res) return res;
+
+    const list = Array.isArray(res.data) ? res.data : [];
+    return { fills: list, latencyMs: res.latencyMs };
+  }
+
+  /**
+   * Authenticated: Cancel all open/conditional/bracket/reduce-only orders for a specific product
    */
   public async cancelAllOrdersForProduct(productId: number): Promise<{ success: boolean } | DeltaApiError> {
     try {
-      const res = await this.request<any>('DELETE', '/v2/orders/all', undefined, { product_id: productId }, true);
+      const res = await this.request<any>(
+        'DELETE',
+        '/v2/orders/all',
+        undefined,
+        {
+          product_id: productId,
+          cancel_limit_orders: true,
+          cancel_stop_orders: true,
+          cancel_reduce_only_orders: true,
+        },
+        true
+      );
       if ('isError' in res) return res;
       return { success: true };
     } catch {
@@ -634,6 +660,40 @@ export class DeltaExchangeClient {
       };
     }
     const res = await this.request<any>('POST', '/v2/orders/bracket', undefined, payload, true);
+    if ('isError' in res) {
+      return res;
+    }
+    return { success: true, data: res.data, latencyMs: res.latencyMs };
+  }
+
+  /**
+   * Authenticated: Edit existing bracket order (Take Profit & Stop Loss) on Delta Exchange
+   */
+  public async editBracketOrder(
+    orderId: string | number,
+    productId: number,
+    stopLossPrice?: number | string,
+    takeProfitPrice?: number | string
+  ): Promise<{ success: boolean; data?: any; latencyMs?: number } | DeltaApiError> {
+    const payload: any = {
+      id: Number(orderId) || orderId,
+      product_id: productId,
+    };
+    if (stopLossPrice && Number(stopLossPrice) > 0) {
+      payload.bracket_stop_loss_price = String(stopLossPrice);
+      payload.stop_loss_order = {
+        stop_price: String(stopLossPrice),
+        order_type: 'market_order',
+      };
+    }
+    if (takeProfitPrice && Number(takeProfitPrice) > 0) {
+      payload.bracket_take_profit_price = String(takeProfitPrice);
+      payload.take_profit_order = {
+        stop_price: String(takeProfitPrice),
+        order_type: 'market_order',
+      };
+    }
+    const res = await this.request<any>('PUT', '/v2/orders/bracket', undefined, payload, true);
     if ('isError' in res) {
       return res;
     }

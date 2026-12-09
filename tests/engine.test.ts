@@ -475,4 +475,250 @@ test('12. FutureSetupEngine: Overextension guard blocks chasing >14% stretched p
   assert.equal(setup, null, 'Overextended >14% parabolic pump must be rejected instead of top-chasing');
 });
 
+test('13. Live Exchange PnL Matching: Computes accurate unrealized PnL and ROE % when /v2/positions/margined omits mark_price, unrealized_pnl, and leverage', async () => {
+  const { SmartBotWorker } = await import('../backend/bot/botWorker.js');
+
+  // BTCUSD: 100 contracts, contract_value=0.001 (0.1 BTC), entry=90000, mark=90900 (+1%), margin=900 (10x implied)
+  // Expected: unrealizedPnl = +900 * 100 * 0.001 = $90, ROE % = (90 / 900) * 100 = +10%
+  const btcPos = {
+    product_id: 27,
+    product_symbol: 'BTCUSD',
+    size: '100',
+    entry_price: '90000',
+    margin: '900',
+    realized_pnl: '0',
+  };
+  const btcCalc = SmartBotWorker.calculateExchangePnl(btcPos, 10, 90900, 0.001);
+  assert.equal(btcCalc.unrealizedPnl, 90);
+  assert.equal(btcCalc.pnlPercent, 10);
+  assert.equal(btcCalc.leverage, 10);
+
+  // ETHUSD Short: -50 contracts, contract_value=0.01 (0.5 ETH), entry=3000, mark=2850 (+5% drop profit), margin=150 (10x implied)
+  // Expected: unrealizedPnl = +150 * 50 * 0.01 = $75, ROE % = (75 / 150) * 100 = +50%
+  const ethPos = {
+    product_id: 169,
+    product_symbol: 'ETHUSD',
+    size: '-50',
+    entry_price: '3000',
+    margin: '150',
+    realized_pnl: '0',
+  };
+  const ethCalc = SmartBotWorker.calculateExchangePnl(ethPos, 10, 2850, 0.01);
+  assert.equal(ethCalc.unrealizedPnl, 75);
+  assert.equal(ethCalc.pnlPercent, 50);
+  assert.equal(ethCalc.leverage, 10);
+});
+
+test('14. Order Manager Live Market Close: Sends reduce_only close and safely reconciles already-closed exchange positions', async () => {
+  const { OrderManager } = await import('../backend/orders/orderManager.js');
+  const orderManager = new OrderManager();
+
+  // Case A: Open long BTCUSD position on Delta -> cancels conflicting orders, sends reduce_only market sell, uses fill price & contractValue
+  const placedPayloads: any[] = [];
+  let canceledPid: number | undefined;
+  const mockLiveClient: any = {
+    hasCredentials: () => true,
+    getPositions: async () => ({
+      positions: [{ product_id: 27, product_symbol: 'BTCUSD', size: '100', entry_price: '90000', margin: '900' }],
+    }),
+    cancelAllOrdersForProduct: async (pid: number) => {
+      canceledPid = pid;
+      return { success: true };
+    },
+    placeOrder: async (payload: any) => {
+      placedPayloads.push(payload);
+      return {
+        order: {
+          id: 999001,
+          average_fill_price: '91000',
+          paid_commission: '4.55',
+        },
+      };
+    },
+    getFills: async () => ({ fills: [] }),
+  };
+
+  const openLiveTrade: any = {
+    tradeId: 'TRD_BTCUSD_LIVE1',
+    orderId: 'ORD_1001',
+    productId: 27,
+    contractValue: 0.001,
+    isExchange: true,
+    executionType: 'EXCHANGE_LIVE',
+    coin: 'BTCUSD',
+    side: 'BUY',
+    entryPrice: 90000,
+    actualFillPrice: 90000,
+    currentPrice: 90950,
+    tp: 95000,
+    sl: 88000,
+    quantity: 100,
+    margin: 900,
+    capitalUsed: 900,
+    leverage: 10,
+    fees: 4.5,
+    realizedPnl: 0,
+    status: 'OPEN',
+  };
+
+  const closeRes = await orderManager.closeTradeMarket(openLiveTrade, 90950, mockLiveClient, [], undefined, 'AUTO CLOSE: Profit');
+  assert.equal(closeRes.success, true);
+  assert.equal(canceledPid, 27);
+  assert.equal(placedPayloads.length, 1);
+  assert.equal(placedPayloads[0].reduce_only, true, 'Market close MUST set reduce_only: true');
+  assert.equal(placedPayloads[0].side, 'sell');
+  assert.equal(closeRes.trade.exitPrice, 91000);
+  // 1000 * 100 * 0.001 = $100 realized PnL
+  assert.equal(closeRes.trade.realizedPnl, 100);
+  assert.equal(closeRes.trade.status, 'CLOSED');
+
+  // Case B: Position already closed on Delta -> does NOT place reverse order, reconciles via getFills
+  const ghostOrders: any[] = [];
+  const mockAlreadyClosedClient: any = {
+    hasCredentials: () => true,
+    getPositions: async () => ({ positions: [] }),
+    cancelAllOrdersForProduct: async () => ({ success: true }),
+    placeOrder: async (payload: any) => {
+      ghostOrders.push(payload);
+      return { order: {} };
+    },
+    getFills: async () => ({
+      fills: [{ price: '91200', commission: '4.56' }],
+    }),
+  };
+
+  const ghostRes = await orderManager.closeTradeMarket(openLiveTrade, 90950, mockAlreadyClosedClient, []);
+  assert.equal(ghostRes.success, true);
+  assert.equal(ghostOrders.length, 0, 'Must NOT submit reverse order if Delta already shows size 0');
+  assert.equal(ghostRes.trade.exitPrice, 91200);
+  assert.equal(ghostRes.trade.realizedPnl, 120);
+  assert.equal(ghostRes.trade.status, 'CLOSED');
+});
+
+test('15. Order Manager TP/SL Sync: Edits active bracket order on Delta Exchange', async () => {
+  const { OrderManager } = await import('../backend/orders/orderManager.js');
+  const orderManager = new OrderManager();
+
+  let editedCall: any = null;
+  const mockClient: any = {
+    hasCredentials: () => true,
+    getOrders: async () => ({
+      orders: [
+        {
+          id: 5551,
+          product_id: 27,
+          bracket_order: true,
+          bracket_stop_loss_price: '88000',
+          bracket_take_profit_price: '95000',
+        },
+      ],
+    }),
+    editBracketOrder: async (orderId: number, productId: number, sl?: string, tp?: string) => {
+      editedCall = { orderId, productId, sl, tp };
+      return { order: { id: orderId } };
+    },
+  };
+
+  const trade: any = {
+    tradeId: 'TRD_EDIT_1',
+    orderId: 'ORD_EDIT_1',
+    productId: 27,
+    coin: 'BTCUSD',
+    side: 'BUY',
+    quantity: 10,
+    tp: 95000,
+    sl: 88000,
+    executionType: 'EXCHANGE_LIVE',
+    status: 'OPEN',
+  };
+
+  const res = await orderManager.updateTradeTpSl(
+    trade,
+    96000,
+    89500,
+    mockClient,
+    [{ id: 27, symbol: 'BTCUSD', tick_size: '0.5' } as any]
+  );
+
+  assert.equal(res.success, true);
+  assert.deepEqual(editedCall, {
+    orderId: 5551,
+    productId: 27,
+    sl: '89500.0',
+    tp: '96000.0',
+  });
+});
+
+test('16. SmartBotWorker Auto Close CUSTOM Lot Mode: Fires single partial close cleanly without double-closing remaining lots', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { BotDatabase } = await import('../backend/database/db.js');
+  const { SmartBotWorker } = await import('../backend/bot/botWorker.js');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'delta-bot-test16-'));
+  try {
+    const db = new BotDatabase(tmpDir);
+    db.updateConfig({
+      autoCloseOnExchangeEnabled: true,
+      autoCloseProfitPnlPercent: 25,
+      autoCloseLossPnlPercent: null,
+      autoCloseLotMode: 'CUSTOM',
+      autoCloseLotSize: 4,
+    });
+
+    const partialTrade: any = {
+      tradeId: 'TRD_AUTO_CUSTOM_1',
+      setupId: 'SETUP_AUTO_1',
+      orderId: 'BOT_ORD_AUTO_1',
+      productId: 27,
+      contractValue: 0.001,
+      exchange: 'Delta',
+      coin: 'BTCUSD',
+      instrumentType: 'Future',
+      side: 'BUY',
+      entryPrice: 90000,
+      actualFillPrice: 90000,
+      currentPrice: 92700, // +3% * 10x = +30% ROE (>= +25%)
+      tp: 99000,
+      sl: 88200,
+      quantity: 10,
+      capitalUsed: 90,
+      margin: 90,
+      leverage: 10,
+      fees: 0,
+      funding: 0,
+      realizedPnl: 0,
+      unrealizedPnl: 27,
+      pnlPercent: 30,
+      createdAt: new Date().toISOString(),
+      status: 'OPEN',
+      executionType: 'BOT_VIRTUAL',
+    };
+    db.saveTrade(partialTrade);
+
+    const worker = new SmartBotWorker(db);
+    (worker as any).liveTickers.set('BTCUSD', {
+      symbol: 'BTCUSD',
+      mark_price: '92700',
+      close: 92700,
+    });
+
+    // First monitor cycle: closes 4 of 10 lots -> 6 remaining, sets autoCloseProfitTriggered = true
+    await (worker as any).monitorActiveTrades();
+    const afterFirst = db.getTrades().find((t) => t.tradeId === 'TRD_AUTO_CUSTOM_1');
+    assert.ok(afterFirst);
+    assert.equal(afterFirst.status, 'OPEN');
+    assert.equal(afterFirst.quantity, 6, 'Should close exactly 4 lots leaving 6 remaining');
+    assert.equal(afterFirst.autoCloseProfitTriggered, true, 'Single-fire flag must be recorded');
+
+    // Second monitor cycle at same price: MUST NOT close another 4 lots!
+    await (worker as any).monitorActiveTrades();
+    const afterSecond = db.getTrades().find((t) => t.tradeId === 'TRD_AUTO_CUSTOM_1');
+    assert.equal(afterSecond?.quantity, 6, 'Remaining 6 lots must stay open without duplicate partial auto-close');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 

@@ -31,6 +31,7 @@ import {
   Coins,
   Settings,
   Flame,
+  RefreshCw,
 } from 'lucide-react';
 import type { TradeRecord, ExchangeConfig } from '../types/index.js';
 import { PriceTransitionCell } from './PriceTransitionCell.js';
@@ -58,6 +59,7 @@ interface LiveOrdersViewProps {
     lotMode?: 'ALL' | 'CUSTOM';
     lotSize?: number;
   }) => Promise<{ success: boolean; error?: string }>;
+  onSyncTrades?: () => Promise<{ success: boolean; error?: string }>;
 }
 
 export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
@@ -70,6 +72,7 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
   onClearDay,
   onClearAllTrades,
   onUpdateAutoCloseSettings,
+  onSyncTrades,
 }) => {
   const [activeTab, setActiveTab] = useState<'OPEN' | 'TP HIT' | 'SL HIT' | 'CLOSED' | 'ALL'>('OPEN');
   const [executionFilter, setExecutionFilter] = useState<'ALL' | 'BOT_VIRTUAL' | 'EXCHANGE_LIVE' | 'SIDE_CHANGED'>('ALL');
@@ -82,6 +85,7 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
   const [showBulkCloseModal, setShowBulkCloseModal] = useState(false);
   const [bulkCloseFilter, setBulkCloseFilter] = useState<'ALL' | 'BOT_VIRTUAL' | 'EXCHANGE_LIVE'>('ALL');
   const [isBulkClosing, setIsBulkClosing] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(false);
   const [editTp, setEditTp] = useState('');
   const [editSl, setEditSl] = useState('');
   const [isUpdating, setIsUpdating] = useState(false);
@@ -124,6 +128,33 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
     }
   }, [config]);
 
+  const handleLiveSync = async () => {
+    if (!onSyncTrades) return;
+    setIsSyncing(true);
+    setCloseStatusMsg(null);
+    try {
+      const res = await onSyncTrades();
+      if (res.success) {
+        setCloseStatusMsg({
+          type: 'success',
+          message: 'Live positions, fills, PnL & open TP/SL brackets synced with Delta Exchange.',
+        });
+      } else {
+        setCloseStatusMsg({
+          type: 'error',
+          message: res.error || 'Delta Exchange sync could not complete.',
+        });
+      }
+    } catch (err: any) {
+      setCloseStatusMsg({
+        type: 'error',
+        message: err.message || 'Network error while syncing with Delta Exchange.',
+      });
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
   const handleSaveAutoClose = async (updates?: {
     enabled?: boolean;
     profit?: number | null;
@@ -134,23 +165,58 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
     setIsSavingAutoClose(true);
     setAutoCloseSaveSuccess(false);
 
+    // Auto-commit any typed custom values if user pressed Save or Toggle without pressing Set first
+    let newProfit = updates?.profit !== undefined ? updates.profit : autoCloseProfit;
+    if (updates?.profit === undefined && customProfitInput.trim() !== '') {
+      const parsed = Number(customProfitInput);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        newProfit = parsed;
+        setAutoCloseProfit(parsed);
+      }
+      setCustomProfitInput('');
+    }
+
+    let newLoss = updates?.loss !== undefined ? updates.loss : autoCloseLoss;
+    if (updates?.loss === undefined && customLossInput.trim() !== '') {
+      const parsed = Number(customLossInput);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        newLoss = parsed;
+        setAutoCloseLoss(parsed);
+      }
+      setCustomLossInput('');
+    }
+
+    let newLotSize = updates?.lotSize !== undefined ? updates.lotSize : autoCloseLotSize;
+    if (updates?.lotSize === undefined && customLotInput.trim() !== '') {
+      const parsed = Number(customLotInput);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        newLotSize = Math.max(1, Math.floor(parsed));
+        setAutoCloseLotSize(newLotSize);
+      }
+      setCustomLotInput('');
+    }
+
     const newEnabled = updates?.enabled !== undefined ? updates.enabled : autoCloseEnabled;
-    const newProfit = updates?.profit !== undefined ? updates.profit : autoCloseProfit;
-    const newLoss = updates?.loss !== undefined ? updates.loss : autoCloseLoss;
     const newLotMode = updates?.lotMode !== undefined ? updates.lotMode : autoCloseLotMode;
-    const newLotSize = updates?.lotSize !== undefined ? updates.lotSize : autoCloseLotSize;
 
     try {
       if (onUpdateAutoCloseSettings) {
-        await onUpdateAutoCloseSettings({
+        const res = await onUpdateAutoCloseSettings({
           enabled: newEnabled,
           profitPnlPercent: newProfit,
           lossPnlPercent: newLoss,
           lotMode: newLotMode,
           lotSize: newLotSize,
         });
+        if (!res.success) {
+          setCloseStatusMsg({
+            type: 'error',
+            message: res.error || 'Failed to save auto close settings',
+          });
+          return;
+        }
       } else {
-        await fetch('/api/trades/auto-close-settings', {
+        const res = await fetch('/api/trades/auto-close-settings', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -161,6 +227,14 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
             lotSize: newLotSize,
           }),
         });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          setCloseStatusMsg({
+            type: 'error',
+            message: data.error || 'Failed to save auto close settings',
+          });
+          return;
+        }
       }
       setAutoCloseSaveSuccess(true);
       setTimeout(() => setAutoCloseSaveSuccess(false), 2500);
@@ -607,7 +681,7 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
         <div className="bg-[#0b0f18] px-4 py-3 border-b border-zinc-800 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 flex-wrap">
             <span className="text-base font-black text-white tracking-wide">{t.coin}</span>
-            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded text-[10px] font-extrabold bg-amber-950 text-amber-300 border border-amber-600 shadow-sm animate-pulse">
+            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded text-[10px] font-extrabold bg-amber-950 text-amber-300 border border-amber-600 shadow-sm">
               <ArrowLeftRight className="w-3 h-3 text-amber-400" />
               <span>SIDE CHANGE ACTIVE</span>
             </span>
@@ -681,7 +755,7 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
           <div className="p-4 space-y-3 bg-[#0a101b]">
             <div className="flex items-center justify-between pb-2 border-b border-zinc-800 flex-wrap gap-2">
               <div className="flex items-center gap-2">
-                <div className={`w-2.5 h-2.5 rounded-full ${exchangeStatus === 'OPEN' ? 'bg-emerald-400 animate-ping' : exchangeStatus === 'TP HIT' ? 'bg-emerald-400' : 'bg-rose-400'}`} />
+                <div className={`w-2.5 h-2.5 rounded-full ${exchangeStatus === 'OPEN' ? 'bg-emerald-400' : exchangeStatus === 'TP HIT' ? 'bg-emerald-400' : 'bg-rose-400'}`} />
                 <h4 className="font-extrabold text-emerald-400 text-xs tracking-wider flex items-center gap-1.5">
                   <Zap className="w-3.5 h-3.5 text-emerald-400" />
                   <span>EXCHANGE ORDER (SIDE CHANGED)</span>
@@ -689,7 +763,7 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
               </div>
               <div className="flex items-center gap-1.5">
                 {exchangeStatus === 'OPEN' ? (
-                  <span className="px-2 py-0.5 rounded text-[9.5px] font-bold bg-emerald-950 text-emerald-300 border border-emerald-800 animate-pulse">
+                  <span className="px-2 py-0.5 rounded text-[9.5px] font-bold bg-emerald-950 text-emerald-300 border border-emerald-800">
                     🟢 ACTIVE / OPEN ON DELTA
                   </span>
                 ) : exchangeStatus === 'TP HIT' ? (
@@ -783,7 +857,7 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
           <div className="p-4 space-y-3 bg-[#0a0e18]">
             <div className="flex items-center justify-between pb-2 border-b border-zinc-800 flex-wrap gap-2">
               <div className="flex items-center gap-2">
-                <div className={`w-2.5 h-2.5 rounded-full ${normalStatus === 'OPEN' ? 'bg-sky-400 animate-ping' : normalStatus === 'TP HIT' ? 'bg-emerald-400' : 'bg-rose-400'}`} />
+                <div className={`w-2.5 h-2.5 rounded-full ${normalStatus === 'OPEN' ? 'bg-sky-400' : normalStatus === 'TP HIT' ? 'bg-emerald-400' : 'bg-rose-400'}`} />
                 <h4 className="font-extrabold text-amber-300 text-xs tracking-wider flex items-center gap-1.5">
                   <Clock className="w-3.5 h-3.5 text-amber-400" />
                   <span>NORMAL SETUP (ORIGINAL SIDE)</span>
@@ -791,7 +865,7 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
               </div>
               <div className="flex items-center gap-1.5">
                 {normalStatus === 'OPEN' ? (
-                  <span className="px-2 py-0.5 rounded text-[9.5px] font-bold bg-sky-950 text-sky-300 border border-sky-800 animate-pulse">
+                  <span className="px-2 py-0.5 rounded text-[9.5px] font-bold bg-sky-950 text-sky-300 border border-sky-800">
                     🔵 TRACKING LIVE (OPEN)
                   </span>
                 ) : normalStatus === 'TP HIT' ? (
@@ -937,15 +1011,15 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pb-3 border-b border-zinc-800">
           <div className="flex items-center gap-3">
             <div className={`p-2.5 rounded-xl border ${autoCloseEnabled ? 'bg-amber-950/80 text-amber-400 border-amber-500 shadow-lg shadow-amber-950/50' : 'bg-zinc-900 text-zinc-500 border-zinc-800'}`}>
-              <Zap className="w-6 h-6 animate-pulse" />
+              <Zap className="w-6 h-6" />
             </div>
             <div>
               <div className="flex items-center gap-2 flex-wrap">
                 <h3 className="text-base font-black text-white tracking-wide flex items-center gap-1.5">
                   <span>Auto Close Order on Exchange</span>
                 </h3>
-                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded text-[10px] font-extrabold bg-sky-950 text-sky-300 border border-sky-600">
-                  <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-ping" />
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded text-[10px] font-extrabold bg-sky-950 text-sky-300 border border-sky-600">
+                  <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />
                   <span>DELTA EXCHANGE LIVE PnL SYNC</span>
                 </span>
                 {autoCloseEnabled ? (
@@ -1024,7 +1098,7 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
               >
                 OFF
               </button>
-              {[100, 120, 150, 200, 300, 500].map((pct) => (
+              {[10, 25, 50, 100, 120, 150, 200, 300, 500].map((pct) => (
                 <button
                   key={`prof_${pct}`}
                   type="button"
@@ -1048,11 +1122,11 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
               <div className="relative flex-1">
                 <input
                   type="number"
-                  min="1"
-                  step="1"
+                  min="0.5"
+                  step="0.5"
                   value={customProfitInput}
                   onChange={(e) => setCustomProfitInput(e.target.value)}
-                  placeholder="Custom Profit % (e.g. 250)"
+                  placeholder="Custom Profit % (e.g. 25)"
                   className="w-full bg-[#080d16] border border-emerald-900 rounded-lg px-2.5 py-1 text-xs text-white placeholder-zinc-600 font-bold focus:border-emerald-500 focus:outline-none"
                 />
                 <span className="absolute right-2.5 top-1 text-xs text-zinc-500 font-bold">%</span>
@@ -1107,7 +1181,7 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
               >
                 OFF
               </button>
-              {[20, 50, 80, 100].map((pct) => (
+              {[10, 20, 30, 50, 80, 100].map((pct) => (
                 <button
                   key={`loss_${pct}`}
                   type="button"
@@ -1131,11 +1205,11 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
               <div className="relative flex-1">
                 <input
                   type="number"
-                  min="1"
-                  step="1"
+                  min="0.5"
+                  step="0.5"
                   value={customLossInput}
                   onChange={(e) => setCustomLossInput(e.target.value)}
-                  placeholder="Custom Loss % (e.g. 35)"
+                  placeholder="Custom Loss % (e.g. 15)"
                   className="w-full bg-[#080d16] border border-rose-900 rounded-lg px-2.5 py-1 text-xs text-white placeholder-zinc-600 font-bold focus:border-rose-500 focus:outline-none"
                 />
                 <span className="absolute right-2.5 top-1 text-xs text-zinc-500 font-bold">%</span>
@@ -1282,7 +1356,7 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
 
           <div className="flex items-center gap-2 self-end md:self-auto">
             {autoCloseSaveSuccess && (
-              <span className="text-emerald-400 text-xs font-bold flex items-center gap-1 animate-pulse">
+              <span className="text-emerald-400 text-xs font-bold flex items-center gap-1">
                 <Check className="w-3.5 h-3.5" /> Saved & Active on Delta!
               </span>
             )}
@@ -1353,7 +1427,7 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
             <div>
               <div className="flex items-center gap-2">
                 <span className="font-black text-sm text-zinc-100">2: Side Change</span>
-                <span className="text-[10px] px-1.5 py-0.2 rounded bg-amber-950 text-amber-300 border border-amber-600 font-bold animate-pulse">
+                <span className="text-[10px] px-1.5 py-0.2 rounded bg-amber-950 text-amber-300 border border-amber-600 font-bold">
                   2 Orders in 1 Card
                 </span>
               </div>
@@ -1476,6 +1550,19 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
               <span>Side Change ({sideChangedOrdersCount})</span>
             </button>
           </div>
+
+          {/* Live Sync with Delta Exchange */}
+          {onSyncTrades && (
+            <button
+              onClick={handleLiveSync}
+              disabled={isSyncing}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-950 hover:bg-sky-900 text-sky-300 border border-sky-700 text-[11px] font-bold transition disabled:opacity-50 cursor-pointer"
+              title="Sync live positions, PnL, fills, and TP/SL brackets directly from Delta Exchange"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 text-sky-400 ${isSyncing ? 'animate-spin' : ''}`} />
+              <span>{isSyncing ? 'Syncing...' : 'Live Sync'}</span>
+            </button>
+          )}
 
           {/* Export to CSV Button */}
           <button
@@ -1770,7 +1857,7 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
                   <h3 className="font-black text-zinc-100 text-sm">
                     Part 2: Side Change Terminal (Dual Orders in 1 Card)
                   </h3>
-                  <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-950 text-amber-300 border border-amber-600 animate-pulse">
+                  <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-950 text-amber-300 border border-amber-600">
                     FEATURE ON
                   </span>
                 </div>
@@ -2152,29 +2239,45 @@ export const LiveOrdersView: React.FC<LiveOrdersViewProps> = ({
                             <div className="text-[10px] text-zinc-500">${t.capitalUsed?.toFixed(1)} margin</div>
                           </td>
 
-                          {/* 50% TP Progress Tracking */}
+                          {/* 50% TP Progress & Auto Close Tracking */}
                           <td className="py-2.5 px-3">
-                            {t.partialProfitBooked ? (
-                              <div className="space-y-0.5">
-                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] bg-amber-950 text-amber-300 border border-amber-700 font-bold">
-                                  <CheckCircle className="w-2.5 h-2.5 text-amber-400" />
-                                  50% BOOKED (SL Trailed)
-                                </span>
-                                {t.partialProfitAmount ? (
-                                  <div className="text-[9px] text-emerald-400 font-mono">
-                                    +${t.partialProfitAmount.toFixed(2)} @ ${t.partialProfitPrice || ((t.entryPrice + t.tp) / 2).toFixed(2)}
-                                  </div>
-                                ) : (
-                                  <div className="text-[9px] text-zinc-400 font-mono">
-                                    @{t.partialProfitPrice || ((t.entryPrice + t.tp) / 2).toFixed(2)}
-                                  </div>
-                                )}
-                              </div>
-                            ) : t.status === 'OPEN' ? (
-                              <span className="text-[10px] text-zinc-400 font-mono">Tracking 50% TP</span>
-                            ) : (
-                              <span className="text-[10px] text-zinc-500 font-mono">-</span>
-                            )}
+                            {(() => {
+                              const bookedPnl = t.partialProfitAmount ?? t.partialProfitBookedPnl;
+                              const bookedPrice = t.partialProfitPrice ?? t.partialProfitBookedPrice;
+                              return (
+                                <div className="space-y-1">
+                                  {t.autoCloseNote && (
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9.5px] bg-sky-950 text-sky-300 border border-sky-700 font-bold">
+                                      <Zap className="w-2.5 h-2.5 text-sky-400" />
+                                      {t.autoCloseNote}
+                                    </span>
+                                  )}
+                                  {t.partialProfitBooked ? (
+                                    <div className="space-y-0.5">
+                                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] bg-amber-950 text-amber-300 border border-amber-700 font-bold">
+                                        <CheckCircle className="w-2.5 h-2.5 text-amber-400" />
+                                        50% BOOKED (SL Trailed)
+                                      </span>
+                                      {bookedPnl !== undefined && bookedPnl !== 0 ? (
+                                        <div className="text-[9px] text-emerald-400 font-mono">
+                                          {bookedPnl >= 0 ? '+' : ''}${bookedPnl.toFixed(2)} @ ${bookedPrice || ((t.entryPrice + t.tp) / 2).toFixed(2)}
+                                        </div>
+                                      ) : (
+                                        <div className="text-[9px] text-zinc-400 font-mono">
+                                          @{bookedPrice || ((t.entryPrice + t.tp) / 2).toFixed(2)}
+                                        </div>
+                                      )}
+                                    </div>
+                                  ) : !t.autoCloseNote ? (
+                                    t.status === 'OPEN' ? (
+                                      <span className="text-[10px] text-zinc-400 font-mono">Tracking 50% TP</span>
+                                    ) : (
+                                      <span className="text-[10px] text-zinc-500 font-mono">-</span>
+                                    )
+                                  ) : null}
+                                </div>
+                              );
+                            })()}
                           </td>
 
                           <td className="py-2.5 px-3">
